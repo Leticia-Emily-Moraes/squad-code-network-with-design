@@ -13,9 +13,9 @@ Code (`claude -p`). The bridge keeps the app's data in a local SQLite database (
 ```sh
 npm install                 # better-sqlite3 (prebuilt binary; Node >= 22)
 npm run dev                 # build index.html from src/, start the bridge, rebuild on src/ changes, restart on server.js / db.js changes
-npm start                   # node server.js → http://127.0.0.1:4317 (--port N or SQUAD_PORT; SQUAD_CLAUDE_BIN for another claude; SQUAD_PROJECTS_DIR for another projects root; SQUAD_DATA_DIR for another database folder; SQUAD_SMTP_* for e-mail notifications, read from a git-ignored .env next to server.js too)
+npm start                   # node server.js → http://127.0.0.1:4317 (--port N or SQUAD_PORT; SQUAD_CLAUDE_BIN for another claude; SQUAD_PROJECTS_DIR for another projects root; SQUAD_DATA_DIR for another database folder; SQUAD_GH_BIN for another gh; SQUAD_SMTP_* for e-mail notifications, read from a git-ignored .env next to server.js too)
 python build.py [--copy]    # full build: regenerates src/avatars.js (needs Pillow), writes index.html (--copy: also ../squad-code-network.html)
-npm test                    # bridge tests + the Figma MCP server's: node --test tests/bridge.test.mjs tests/figma-mcp.test.mjs (tests/fake-claude.mjs and a fake Figma API, no API cost)
+npm test                    # bridge tests + the Figma MCP server's: node --test tests/bridge.test.mjs tests/figma-mcp.test.mjs (tests/fake-claude.mjs, tests/fake-gh.mjs and a fake Figma API, no API cost)
 node --test --test-name-pattern "<test name>" tests/bridge.test.mjs   # single bridge test
 node --check src/app.js     # quick syntax check after edits
 python tests/ui_test.py     # optional UI tests (needs Playwright + Chromium; CHROMIUM_EXECUTABLE, SQUAD_PREVIEW_DIR)
@@ -134,6 +134,19 @@ variable reaches the server as the literal text. The server only issues GET requ
 code of a built-in server (`BUILTIN_MCP_FILES`) so the export can ship it. The server caches JSON answers on disk for 5 minutes
 (`FIGMA_CACHE_TTL_S`, `FIGMA_CACHE_DIR`; key = sha256 of token + URL, private folder; errors and `figma_whoami` are never cached;
 every tool takes `fresh`).
+Automatic pull requests: `git-pr.js` (`createGitPr`, no dependencies; git and `gh` through spawn, never a shell, with
+`GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1` and the projects' `GIT_CEILING_DIRECTORIES`). `POST /api/git/branch {project, branch, base,
+deps, remote}` (`startBranch`) runs before a feature's first step: a repository without commits gets its first commit on `<base>` with
+whatever the folder holds; pending changes of the checked-out branch are committed there (`wip: ...`, reported as `saved`); an
+existing branch is switched to; a new one starts from the first dependency branch with commits not in the base and not merged on
+GitHub (`gh pr list --state merged`), so PRs stack, else from `origin/<base>` (after a fetch) or `<base>` (created at HEAD when
+missing). `POST /api/git/pr {project, branch, base, defaultBase, title, body, draft, remote}` (`openPr`) commits only when the branch is
+the checked-out one (a step of another feature running in the folder is never disturbed), refuses a branch with no commits beyond its
+base (409), without a remote stops there (`pushed:false`), else pushes the branch (plus a stacked base, or the default base when the
+GitHub repository does not have it yet) and runs `gh pr create --body-file` or, with an open PR, `gh pr edit`. Branch names
+(`validBranch`) and remotes (`validRemote`: github.com https/ssh only; `SQUAD_GIT_LOCAL_REMOTE=1` also accepts an absolute path, tests)
+are validated; one git job per folder at a time (`gitLocks`); `/api/health` reports `git: {available, gh}`. Tests use
+`tests/fake-gh.mjs` (`FAKE_GH_STATE`, `FAKE_GH_LOG`) and a bare repository.
 E-mail notifications: `mailer.js` (no dependencies) is an SMTP client for Gmail with an app password (465 implicit TLS, other
 ports STARTTLS, `SQUAD_SMTP_TLS=implicit|starttls` overrides, AUTH PLAIN/LOGIN; `SQUAD_SMTP_TLS=off` only for a loopback host, tests;
 network/TLS errors in Portuguese, `netMessage`) plus `createMailQueue`, which groups notices
@@ -277,6 +290,15 @@ self-signed `tests/fixtures/smtp-cert.pem` trusted through `NODE_EXTRA_CA_CERTS`
   squad in use); `project.agentIds`/`commanderId` are **derived mirrors** kept by `applySquad`/`syncSquad` —
   change membership through the squad, not the project. Projects also carry documentation fields (`vision`,
   `scopeIn`, `scopeOut`, `glossary`, `architecture`, `adrs[]`) and features carry `tasks`.
+- PR automática: `project.git` = `{auto:'off'|'draft'|'ready', remote, base}` (`projectGit`, `gitRemote`, in `normalizeWorkspace` and
+  `blankProject`; form fields `projectGitHTML` in `#projectForm`, validated in `saveProject`; default off) and `feature.git` = `{branch,
+  base, url, number, draft, at, error}` (`featureGit`, persisted). With `gitAuto(p)`, `liveStep` first calls `gitFeatureStart` on the
+  first step of a feature's run (`owner.gitFor`): `/api/git/branch` with `gitBranchName` (`feat/<key>-<title slug>`, kept in `f.git`)
+  and the dependencies' branches (`gitDepBranches`, latest approved first); a failure fails the step. `buildStepPrompt` adds a `## Git`
+  line (stay on the branch, no push, no PR). `approveFeature(id,true)` with real outputs calls `gitFeaturePr` (`/api/git/pr`, body
+  `prBody` from `deliveryReport`, title `<key>: <title>`, stacked note), which fills `f.git` and notifies `pr-opened`/`pr-failed`.
+  `gitPrHTML` shows branch, PR link, error and **Abrir/Atualizar PR** (`feature-pr`) in the review side panel; the review header
+  shows the PR tag. Demo runs never touch git.
 - Project folder: `project.folder` (persisted, `projectFolderName` = `<code>-<name>` slug, unique; `normalizeWorkspace` derives it
   for older backups) is set once by `createOperation` at creation and never follows a rename; deleting the project keeps the folder on
   disk. `runOptionsFor(a,r,p)` sends it as `project`, so live steps and chats run in `projects/<folder>` (`projectDirLabel` shows

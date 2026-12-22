@@ -13,6 +13,7 @@
  *   SQUAD_PROJECTS_DIR root of the per-project folders (default: ./projects next to this file)
  *   SQUAD_DATA_DIR    folder of the SQLite database, squad.db (default: ./data next to this file)
  *   SQUAD_SMTP_*, SQUAD_NOTIFY_EMAIL, SQUAD_MAIL_*  e-mail notifications through Gmail SMTP (see mailer.js)
+ *   SQUAD_GH_BIN      GitHub CLI used by the automatic pull requests (default: "gh"; git-pr.js)
  *   SQUAD_ENV_FILE    file with KEY=value lines loaded at start (default: .env next to this file; empty = none). Variables
  *                     already in the environment win.
  */
@@ -50,6 +51,7 @@ const LEGACY_FILE = path.join(DATA_DIR, 'workspace.json');
 const MAX_WORKSPACE = 64 * 1024 * 1024;
 const dbModule = require('./db.js');
 const mailer = require('./mailer.js');
+const { createGitPr } = require('./git-pr.js');
 const MAIL = mailer.mailConfig();
 const mailQueue = mailer.createMailQueue(MAIL, { appUrl: `http://${HOST}:${PORT}` });
 const mailStatus = () => ({ configured: MAIL.configured, error: MAIL.error, to: MAIL.configured ? MAIL.to : '', from: MAIL.configured ? MAIL.user : '', delayMs: MAIL.delayMs, maxPerHour: MAIL.maxPerHour, ...mailQueue.status() });
@@ -173,6 +175,7 @@ const tokenEnv = () => Object.fromEntries(Object.entries(TOKEN_ENV).filter(([k])
  * would work on whatever repository holds PROJECTS_DIR, such as this app's clone. GIT_CEILING_DIRECTORIES (startRun) covers the rest. */
 const gitCeiling = () => [longPath(PROJECTS_DIR), process.env.GIT_CEILING_DIRECTORIES].filter(Boolean).join(path.delimiter);
 let gitMissing = false;
+const gitLocks = new Map();
 function ensureProjectRepo(dir) {
   if (gitMissing || fs.existsSync(path.join(dir, '.git'))) return Promise.resolve();
   return new Promise(resolve => {
@@ -182,6 +185,18 @@ function ensureProjectRepo(dir) {
       resolve();
     });
   });
+}
+
+// Automatic pull requests (git-pr.js): the feature's branch before its first step, the PR when the person approves the delivery.
+// SQUAD_GIT_LOCAL_REMOTE=1 accepts a bare repository on disk as the remote (tests only).
+const gitPr = createGitPr({ spawnBin, resolveBin, ghBin: process.env.SQUAD_GH_BIN || 'gh', ceiling: gitCeiling, tmpDir: TMP_DIR, allowLocalRemote: process.env.SQUAD_GIT_LOCAL_REMOTE === '1' });
+/** The project's folder for a git route: created and made a repository when missing. */
+async function gitProjectDir(name) {
+  const dir = projectDir(name);
+  await fsp.mkdir(dir, { recursive: true });
+  await ensureProjectRepo(dir);
+  if (gitMissing) throw Object.assign(new Error('git não encontrado. Instale o Git para usar a PR automática.'), { status: 503 });
+  return longPath(dir);
 }
 
 /** Folder of a project under PROJECTS_DIR; the name is a plain slug, so it cannot leave the root. */
@@ -607,7 +622,7 @@ async function handle(req, res) {
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const bin = url.searchParams.get('claudePath') || DEFAULT_BIN;
       const info = await claudeVersion(bin);
-      return json(res, 200, { ok: true, bridge: 'squad-code', claudeVersion: info.version, claudePath: info.resolved, claudeError: info.error, defaultCwd: process.cwd(), projectsDir: longPath(PROJECTS_DIR), home: HOME, platform: process.platform, activeRuns: activeCount(), maxConcurrent, dbReady: !setupNeeded(), dbPath: store?.file || DB_FILE, figmaToken: Boolean(process.env.FIGMA_TOKEN), email: mailStatus(), limits: planLimits });
+      return json(res, 200, { ok: true, bridge: 'squad-code', claudeVersion: info.version, claudePath: info.resolved, claudeError: info.error, defaultCwd: process.cwd(), projectsDir: longPath(PROJECTS_DIR), home: HOME, platform: process.platform, activeRuns: activeCount(), maxConcurrent, dbReady: !setupNeeded(), dbPath: store?.file || DB_FILE, figmaToken: Boolean(process.env.FIGMA_TOKEN), email: mailStatus(), limits: planLimits, git: { available: !gitMissing, ...await gitPr.ghStatus() } });
     }
     // E-mail notifications: the page sends the notices, the bridge groups them (MAIL.delayMs) and sends them to the address of its
     // own environment. The page never chooses the recipient. /test sends at once and reports the SMTP error.
@@ -716,6 +731,15 @@ async function handle(req, res) {
       const key = decodeURIComponent(parts[3]);
       if (req.method === 'PUT' || req.method === 'POST') return json(res, 200, needStore().saveChat(parts[2], key, await readBody(req, MAX_WORKSPACE)));
       if (req.method === 'DELETE') return json(res, 200, needStore().deleteChat(parts[2], key));
+    }
+    // Automatic PRs: POST /api/git/branch {project, branch, base, deps, remote} and POST /api/git/pr {project, branch, base,
+    // defaultBase, title, body, draft, remote}. One git operation per project folder at a time.
+    if (req.method === 'POST' && (url.pathname === '/api/git/branch' || url.pathname === '/api/git/pr')) {
+      const body = await readBody(req);
+      const dir = await gitProjectDir(body.project);
+      const job = (gitLocks.get(dir) || Promise.resolve()).catch(() => {}).then(() => url.pathname.endsWith('/pr') ? gitPr.openPr(dir, body) : gitPr.startBranch(dir, body));
+      gitLocks.set(dir, job);
+      try { return json(res, 200, { ok: true, ...await job }); } finally { if (gitLocks.get(dir) === job) gitLocks.delete(dir); }
     }
     if (url.pathname === '/api/claude/settings') {
       const scope = url.searchParams.get('scope') || 'user';
