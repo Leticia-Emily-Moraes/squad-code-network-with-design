@@ -808,3 +808,86 @@ test('e-mail notifications: a server without STARTTLS on 587 is refused before t
     assert.deepEqual(tlsSmtp.logins, []);
   } finally { await b2.stop(); tlsSmtp.srv.close(); }
 });
+
+test('automatic PRs: a branch per feature (stacked on unmerged dependencies), pending work kept, PR opened and updated with gh', async () => {
+  const dir = tmp('squad-git-'); extraDirs.push(dir);
+  const remote = path.join(dir, 'remote.git'), ghState = path.join(dir, 'gh.json'), ghLog = path.join(dir, 'gh.log');
+  execFileSync('git', ['init', '--bare', '-q', '-b', 'main', remote]);
+  const b = await startBridge(tmp('squad-git-data-'), undefined, { SQUAD_GH_BIN: path.join(ROOT, 'tests', 'fake-gh.mjs'), SQUAD_GIT_LOCAL_REMOTE: '1', FAKE_GH_STATE: ghState, FAKE_GH_LOG: ghLog });
+  const post = async (route, body) => { const r = await b.api('/api/git/' + route, { method: 'POST', body: JSON.stringify(body) }); return { status: r.status, ...(await r.json()) }; };
+  const folder = path.join(projectsRoot, 'pr-auto'), g = (...a) => execFileSync('git', a, { cwd: folder, encoding: 'utf8' }).trim();
+  mkdirSync(folder, { recursive: true }); writeFileSync(path.join(folder, 'antes.txt'), 'trabalho de antes da PR automática\n');
+  const health = await (await b.api('/api/health')).json();
+  assert.deepEqual(health.git, { available: true, gh: true });
+
+  let r = await post('branch', { project: 'pr-auto', branch: 'feat/f00-setup', base: 'main', remote });
+  assert.equal(r.status, 200, r.error);
+  assert.deepEqual([r.created, r.base, r.stacked], [true, 'main', false]);
+  assert.equal(g('branch', '--show-current'), 'feat/f00-setup');
+  assert.equal(g('log', '--format=%s', 'main'), 'Início do repositório');
+  assert.equal(g('ls-tree', '--name-only', 'main'), 'antes.txt');
+  assert.equal(g('remote', 'get-url', 'origin'), remote);
+  writeFileSync(path.join(folder, 'setup.txt'), 'setup\n');
+
+  r = await post('pr', { project: 'pr-auto', branch: 'feat/f00-setup', base: 'main', defaultBase: 'main', title: 'F00: Setup do projeto', body: '## Relatório\nfeito', draft: true, remote });
+  assert.equal(r.status, 200, r.error);
+  assert.deepEqual([r.committed, r.pushed, r.url, r.number, r.draft, r.updated], [true, true, 'https://github.com/squad/teste/pull/1', 1, true, false]);
+  assert.equal(g('log', '-1', '--format=%s', 'feat/f00-setup'), 'F00: Setup do projeto');
+  // The empty remote got its base too, so the PR has somewhere to point.
+  assert.match(execFileSync('git', ['branch', '--list'], { cwd: remote, encoding: 'utf8' }), /feat\/f00-setup[\s\S]*main/);
+  let gh = JSON.parse(readFileSync(ghState, 'utf8'));
+  assert.deepEqual([gh.prs['feat/f00-setup'].base, gh.prs['feat/f00-setup'].body, gh.prs['feat/f00-setup'].isDraft], ['main', '## Relatório\nfeito', true]);
+
+  // F01 depends on F00, whose PR is not merged: it stacks on F00's branch.
+  r = await post('branch', { project: 'pr-auto', branch: 'feat/f01-login', base: 'main', deps: ['feat/f00-setup'], remote });
+  assert.deepEqual([r.created, r.base, r.stacked], [true, 'feat/f00-setup', true]);
+  assert.ok(existsSync(path.join(folder, 'setup.txt')));
+  writeFileSync(path.join(folder, 'login.txt'), 'login\n');
+  // F02 starts while F01 waits for review: F01's work is committed on F01's branch first, and F02 does not see it.
+  r = await post('branch', { project: 'pr-auto', branch: 'feat/f02-busca', base: 'main', deps: ['feat/f00-setup'], remote });
+  assert.deepEqual([r.saved, r.base], ['feat/f01-login', 'feat/f00-setup']);
+  assert.match(g('log', '-1', '--format=%s', 'feat/f01-login'), /^wip: trabalho pendente em feat\/f01-login/);
+  assert.ok(!existsSync(path.join(folder, 'login.txt')));
+  // Once F00 is merged on GitHub, new branches start from the base again.
+  gh.prs['feat/f00-setup'].state = 'MERGED'; writeFileSync(ghState, JSON.stringify(gh));
+  r = await post('branch', { project: 'pr-auto', branch: 'feat/f03-perfil', base: 'main', deps: ['feat/f00-setup'], remote });
+  assert.deepEqual([r.base, r.stacked], ['main', false]);
+  // Back to an existing branch: no new base.
+  r = await post('branch', { project: 'pr-auto', branch: 'feat/f01-login', base: 'main', remote });
+  assert.equal(r.created, false);
+  assert.equal(g('branch', '--show-current'), 'feat/f01-login');
+  await post('branch', { project: 'pr-auto', branch: 'feat/f03-perfil', base: 'main', remote });
+
+  // F01 approved while another branch is checked out: nothing in the folder changes, the PR goes to F00's branch.
+  writeFileSync(path.join(folder, 'perfil.txt'), 'em andamento\n');
+  r = await post('pr', { project: 'pr-auto', branch: 'feat/f01-login', base: 'feat/f00-setup', defaultBase: 'main', title: 'F01: Login', body: 'corpo', draft: false, remote });
+  assert.equal(r.status, 200, r.error);
+  assert.deepEqual([r.committed, r.number, r.draft], [false, 2, false]);
+  assert.equal(g('branch', '--show-current'), 'feat/f03-perfil');
+  assert.match(g('status', '--porcelain'), /perfil\.txt/);
+  gh = JSON.parse(readFileSync(ghState, 'utf8'));
+  assert.equal(gh.prs['feat/f01-login'].base, 'feat/f00-setup');
+  // A second approval (after rework) updates the open PR.
+  r = await post('pr', { project: 'pr-auto', branch: 'feat/f01-login', base: 'feat/f00-setup', defaultBase: 'main', title: 'F01: Login', body: 'corpo novo', remote });
+  assert.deepEqual([r.updated, r.number], [true, 2]);
+  assert.equal(JSON.parse(readFileSync(ghState, 'utf8')).prs['feat/f01-login'].body, 'corpo novo');
+  assert.ok(readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse).every(c => c.prompt === '1'));
+
+  // Without a remote the delivery is only committed.
+  await post('branch', { project: 'pr-local', branch: 'feat/f00-setup', base: 'main' });
+  writeFileSync(path.join(projectsRoot, 'pr-local', 'a.txt'), 'a\n');
+  r = await post('pr', { project: 'pr-local', branch: 'feat/f00-setup', base: 'main', defaultBase: 'main', title: 'F00' });
+  assert.deepEqual([r.status, r.committed, r.pushed, r.url], [200, true, false, null]);
+  r = await post('pr', { project: 'pr-local', branch: 'feat/f09-nada', base: 'main', title: 'F09' });
+  assert.equal(r.status, 409);
+  await post('branch', { project: 'pr-local', branch: 'feat/f01-vazia', base: 'main' });
+  r = await post('pr', { project: 'pr-local', branch: 'feat/f01-vazia', base: 'main', title: 'F01' });
+  assert.equal(r.status, 409);
+  assert.match(r.error, /não tem commits além de main/);
+
+  // Validation: branch names, GitHub-only remotes and plain project folders.
+  assert.equal((await post('branch', { project: 'pr-auto', branch: '-x', base: 'main' })).status, 400);
+  assert.equal((await post('branch', { project: 'pr-auto', branch: 'feat/a..b', base: 'main' })).status, 400);
+  assert.equal((await post('branch', { project: 'pr-auto', branch: 'feat/ok', base: 'main', remote: 'https://evil.example/x/y' })).status, 400);
+  assert.equal((await post('branch', { project: '../fora', branch: 'feat/ok', base: 'main' })).status, 400);
+});
