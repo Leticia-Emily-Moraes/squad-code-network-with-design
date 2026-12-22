@@ -295,7 +295,11 @@ self-signed `tests/fixtures/smtp-cert.pem` trusted through `NODE_EXTRA_CA_CERTS`
   base, url, number, draft, at, error}` (`featureGit`, persisted). With `gitAuto(p)`, `liveStep` first calls `gitFeatureStart` on the
   first step of a feature's run (`owner.gitFor`): `/api/git/branch` with `gitBranchName` (`feat/<key>-<title slug>`, kept in `f.git`)
   and the dependencies' branches (`gitDepBranches`, latest approved first); a failure fails the step. `buildStepPrompt` adds a `## Git`
-  line (stay on the branch, no push, no PR). `approveFeature(id,true)` with real outputs calls `gitFeaturePr` (`/api/git/pr`, body
+  block (`stepGitBlock`: stay on the branch, no push, no PR). With or without PR automática, agents whose role writes code
+  (`CODE_ROLES`, `writesCode`) are told to commit each finished task on the current branch: one compact sentence, no body, no
+  co-author line (`COMMIT_MSG_RULE`; the run's `--settings` also sets `attribution`/`includeCoAuthoredBy` off); `openPr` commits only what
+  is left. The export gives those agents the same rule (`## Commits` in `.claude/agents/*.md`) and its `.claude/settings.json` turns
+  attribution off. `approveFeature(id,true)` with real outputs calls `gitFeaturePr` (`/api/git/pr`, body
   `prBody` from `deliveryReport`, title `<key>: <title>`, stacked note), which fills `f.git` and notifies `pr-opened`/`pr-failed`.
   `gitPrHTML` shows branch, PR link, error and **Abrir/Atualizar PR** (`feature-pr`) in the review side panel; the review header
   shows the PR tag. Demo runs never touch git.
